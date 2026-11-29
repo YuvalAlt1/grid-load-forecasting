@@ -35,6 +35,10 @@ def build_features(df: pd.DataFrame, is_train: bool = True) -> pd.DataFrame:
     # 2. Domain-specific thermal load features (Heating & Cooling Degree Hours)
     # Assumes weather forecast for t + 24h is aligned or shifted appropriately
     if "temp_c" in data.columns:
+        if "temp_min_c" in data.columns and "temp_max_c" in data.columns:
+            data["temp_spatial_spread"] = (
+                data["temp_max_c"].shift(-HORIZON_HOURS) - data["temp_min_c"].shift(-HORIZON_HOURS)
+            )
         temp_target = data["temp_c"].shift(-HORIZON_HOURS)
         data["hdd_18"] = np.maximum(0.0, 18.0 - temp_target)
         data["cdd_22"] = np.maximum(0.0, temp_target - 22.0)

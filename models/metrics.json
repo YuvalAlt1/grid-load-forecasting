@@ -1,0 +1,15 @@
+{
+  "cv_metrics": {
+    "naive_mae": 92.686,
+    "naive_smape": 6.265,
+    "lgb_p50_mae": 32.622,
+    "lgb_p50_smape": 2.213,
+    "pinball_p10": 7.828,
+    "pinball_p50": 16.311,
+    "pinball_p90": 7.972,
+    "picp_80": 0.73
+  },
+  "inference_latency_ms_24h": 6.96,
+  "num_training_rows": 17328,
+  "num_features": 24
+}

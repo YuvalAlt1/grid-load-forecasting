@@ -6,3 +6,38 @@ __pycache__/
 *.joblib
 *.parquet
 .DS_Store
+GEFCom2014 Data/
+
+# Virtual environments (variants)
+venv/
+env/
+ENV/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Generated artifacts
+reports/
+logs/
+*.log
+temp/
+
+# Environment secrets
+.env
+.env.local
+.env.*.local
+
+# Package installation
+*.egg-info/
+dist/
+build/
+
+# Tool caches
+.mypy_cache/
+.coverage
+
+# OS specific
+Thumbs.db
