@@ -146,6 +146,23 @@ class TestDriftCheckEndpoint:
 class TestEndpointRobustness:
     """Test edge cases and error handling."""
 
+    @pytest.mark.parametrize(
+        ("endpoint", "loader", "detail"),
+        [
+            ("/predict", "_get_predictor", "Prediction failed"),
+            ("/drift-check", "_get_drift_detector", "Drift check failed"),
+        ],
+    )
+    def test_missing_artifact_returns_error(self, client, sample_records, monkeypatch, endpoint, loader, detail):
+        """Missing model artifacts should result in an HTTP error rather than an uncaught exception."""
+        def missing_artifact():
+            raise FileNotFoundError("artifact not found")
+
+        monkeypatch.setattr(f"src.api.{loader}", missing_artifact)
+        response = client.post(endpoint, json={"records": [r.model_dump() for r in sample_records]})
+        assert response.status_code == 500
+        assert response.json()["detail"] == f"{detail}: artifact not found"
+
     def test_predict_with_empty_records(self, client):
         """Predict with empty records should handle gracefully."""
         request_data = PredictionRequest(records=[], explain=False)
