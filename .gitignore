@@ -41,3 +41,10 @@ build/
 
 # OS specific
 Thumbs.db
+
+# Documentation guides (local only, not part of deliverable)
+GIT_QUICK_REFERENCE.md
+GIT_WORKFLOW.md
+IMPLEMENTATION_SUMMARY.md
+COMPLETION_REPORT.md
+COMMIT_GUIDE.md
