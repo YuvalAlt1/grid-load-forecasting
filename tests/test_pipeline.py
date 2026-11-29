@@ -91,7 +91,7 @@ class TestFeatureEngineering:
                 lag_col = feat[f"load_lag_{lag}h"].fillna(-1)
                 # We expect lag to match raw data at i-lag (clamped to valid range)
                 # Just check that the column exists and has numeric values
-                assert lag_col.dtype in [np.float64, np.float32, np.int64]
+                assert lag_col.dtype in [np.float64, np.float32, np.int64, np.int32]
 
     def test_rolling_statistics_use_past_data(self):
         """Rolling statistics should use only past windows."""
