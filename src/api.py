@@ -188,7 +188,7 @@ async def predict(request: PredictionRequest) -> PredictionResponse:
 
         return PredictionResponse(forecasts=forecasts, summary=summary)
 
-    except (ValueError, KeyError, AttributeError) as e:
+    except (ValueError, KeyError, AttributeError, FileNotFoundError) as e:
         raise HTTPException(status_code=500, detail=f"Prediction failed: {e!s}")
 
 
@@ -233,7 +233,7 @@ async def drift_check(request: DriftCheckRequest) -> DriftCheckResponse:
             summary=drift_result,
         )
 
-    except (ValueError, KeyError, AttributeError) as e:
+    except (ValueError, KeyError, AttributeError, FileNotFoundError) as e:
         raise HTTPException(status_code=500, detail=f"Drift check failed: {e!s}")
 
 
