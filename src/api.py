@@ -10,8 +10,9 @@ import pandas as pd
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
+from src.features import HORIZON_HOURS, build_features
 from src.monitor import DriftDetector
-from src.predict import QuantilePredictor
+from src.predict import QuantilePredictor, align_actuals, forecast_timestamps
 
 app = FastAPI(
     title="Grid Load Forecasting",
@@ -20,6 +21,7 @@ app = FastAPI(
 )
 
 MODELS_DIR = Path("models")
+MIN_RECORDS = 168 + HORIZON_HOURS + 1  # longest lag + forecast horizon
 _predictor: QuantilePredictor | None = None
 _drift_detector: DriftDetector | None = None
 _model_metadata: dict | None = None
@@ -64,8 +66,8 @@ class HourlyRecord(BaseModel):
     """Single hourly load and weather record."""
 
     timestamp: str = Field(..., description="ISO 8601 timestamp")
-    load_mw: float = Field(..., description="Actual observed load (MW)")
-    temp_c: float = Field(..., description="Temperature (°C)")
+    load_mw: float | None = Field(None, description="Observed load (MW); leave out for future hours")
+    temp_c: float = Field(..., description="Temperature (°C); use the weather forecast for future hours")
     temp_min_c: float | None = Field(None, description="Min temperature (°C)")
     temp_max_c: float | None = Field(None, description="Max temperature (°C)")
 
@@ -113,6 +115,21 @@ class DriftCheckResponse(BaseModel):
     summary: dict
 
 
+def _records_to_frame(records: list[HourlyRecord]) -> pd.DataFrame:
+    """Validate a batch and return it as an hourly DataFrame."""
+    df = pd.DataFrame([r.model_dump() for r in records])
+    if len(df) < MIN_RECORDS:
+        raise HTTPException(422, f"At least {MIN_RECORDS} consecutive hourly records are needed, got {len(df)}")
+    df["timestamp"] = pd.to_datetime(df["timestamp"])
+    df = df.sort_values("timestamp").reset_index(drop=True)
+    if not (df["timestamp"].diff().iloc[1:] == pd.Timedelta(hours=1)).all():
+        raise HTTPException(422, "Records must be hourly with no gaps or duplicates")
+    if df[["temp_min_c", "temp_max_c"]].isna().any().any():
+        raise HTTPException(422, "temp_min_c and temp_max_c are needed for every record")
+    df["load_mw"] = df["load_mw"].astype(float)
+    return df
+
+
 # ============================================================================
 # Endpoints
 # ============================================================================
@@ -129,7 +146,7 @@ async def health_check() -> dict:
     metadata = _get_metadata()
     return {
         "status": "healthy",
-        "model_loaded": MODELS_DIR / "quantile_lgbm_bundle.joblib" in {Path(MODELS_DIR / "quantile_lgbm_bundle.joblib")},
+        "model_loaded": (MODELS_DIR / "quantile_lgbm_bundle.joblib").exists(),
         "metadata": metadata,
     }
 
@@ -146,19 +163,16 @@ async def predict(request: PredictionRequest) -> PredictionResponse:
         Quantile forecasts with anomaly flags and optional SHAP values
     """
     try:
-        # Convert request records to DataFrame
-        records_data = [r.model_dump(exclude_unset=False) for r in request.records]
-        df = pd.DataFrame(records_data)
-
-        # Extract actual load if provided
-        actual_load = df["load_mw"].to_numpy() if "load_mw" in df.columns else None
-
-        # Run inference pipeline
+        df = _records_to_frame(request.records)
         predictor = _get_predictor()
-        from src.features import build_features
-
         feat_df = build_features(df, is_train=False)
+        if feat_df.empty:
+            raise HTTPException(422, "Not enough observed load history to make a forecast")
+        actual_load = align_actuals(df, feat_df, df["load_mw"])
+        observed = ~np.isnan(actual_load)
+        target_ts = forecast_timestamps(feat_df)
         pred = predictor.predict(feat_df, actual_load=actual_load)
+        pred["anomaly_flags"] = pred["anomaly_flags"] & observed
 
         # Optionally compute SHAP explanations
         shap_values = None
@@ -170,20 +184,20 @@ async def predict(request: PredictionRequest) -> PredictionResponse:
         forecasts: list[QuantileForecast] = []
         for i in range(len(pred["p10"])):
             forecast = QuantileForecast(
-                timestamp=df.iloc[i]["timestamp"],
+                timestamp=target_ts.iloc[i].isoformat(),
                 p10=float(pred["p10"][i]),
                 p50=float(pred["p50"][i]),
                 p90=float(pred["p90"][i]),
-                actual_load_mw=float(actual_load[i]) if actual_load is not None else None,
-                is_anomaly=bool(pred.get("anomaly_flags", [False])[i]) if "anomaly_flags" in pred else None,
-                anomaly_severity=float(pred.get("anomaly_severity", [0.0])[i]) if "anomaly_severity" in pred else None,
+                actual_load_mw=float(actual_load[i]) if observed[i] else None,
+                is_anomaly=bool(pred["anomaly_flags"][i]) if observed[i] else None,
+                anomaly_severity=float(pred["anomaly_severity"][i]) if observed[i] else None,
                 top_shap_features=shap_values.get(str(i), None) if shap_values else None,
             )
             forecasts.append(forecast)
 
         summary = {
             "num_forecasts": len(forecasts),
-            "num_anomalies": int(np.sum(pred.get("anomaly_flags", []))) if "anomaly_flags" in pred else 0,
+            "num_anomalies": int(np.sum(pred["anomaly_flags"])),
         }
 
         return PredictionResponse(forecasts=forecasts, summary=summary)
@@ -204,14 +218,7 @@ async def drift_check(request: DriftCheckRequest) -> DriftCheckResponse:
         Drift detection results with feature-level statistics
     """
     try:
-        # Convert request records to DataFrame
-        records_data = [r.model_dump(exclude_unset=False) for r in request.records]
-        df = pd.DataFrame(records_data)
-
-        # Build features
-        from src.features import build_features
-
-        feat_df = build_features(df, is_train=False)
+        feat_df = build_features(_records_to_frame(request.records), is_train=False)
 
         # Run drift detection
         detector = _get_drift_detector()

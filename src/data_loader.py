@@ -5,77 +5,51 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-DEFAULT_DATA_PATH = Path("data/hourly_load.parquet")
+DEFAULT_DATA_PATH = Path("data/gefcom2014_load.parquet")
 GEFCOM_CANDIDATE_DIRS = [
-    Path("data/GEFCom2014 Data/GEFCom2014-L-V2"),
-    Path("GEFCom2014 Data/GEFCom2014-L-V2"),
+    Path("data/GEFCom2014 Data/GEFCom2014-L_V2/Load"),
+    Path("GEFCom2014 Data/GEFCom2014-L_V2/Load"),
 ]
-
-
-def _parse_gefcom_timestamp(series: pd.Series) -> pd.Series:
-    """Parse GEFCom2014 timestamps (handles 'MMDDYYYY H:MM' and standard ISO formats)."""
-    if pd.api.types.is_datetime64_any_dtype(series):
-        return pd.to_datetime(series)
-    s = series.astype(str).str.strip()
-    parsed = pd.to_datetime(s, format="%m%d%Y %H:%M", errors="coerce")
-    if parsed.isna().mean() > 0.1:
-        parsed = pd.to_datetime(s, errors="coerce")
-    return parsed
+GEFCOM_START = "2001-01-01 01:00"
+GEFCOM_TASKS = 15
 
 
 def parse_gefcom2014_load(gefcom_dir: Path) -> pd.DataFrame:
     """
-    Read Excel workbooks inside GEFCom2014-L-V2, extract hourly LOAD and
-    weather station temperatures (w1..w25), deduplicate overlapping task files,
-    and return a clean hourly DataFrame.
+    Read the GEFCom2014 load-track CSVs (Tasks 1-15 plus the Task 15 solution)
+    and return one continuous hourly DataFrame.
+
+    The raw timestamps are not zero-padded, so "1112010" can mean Jan 11 or Nov 1.
+    The files are consecutive and hourly, so timestamps are rebuilt by position and
+    then checked against the raw strings.
     """
-    xlsx_files = sorted(gefcom_dir.rglob("*.xlsx"))
-    if not xlsx_files:
-        raise FileNotFoundError(f"No .xlsx files found under {gefcom_dir}")
+    frames = [
+        pd.read_csv(gefcom_dir / f"Task {i}" / f"L{i}-train.csv")
+        for i in range(1, GEFCOM_TASKS + 1)
+    ]
+    solution_dir = gefcom_dir / "Solution to Task 15"
+    solution = pd.read_csv(solution_dir / "solution15_L_temperature.csv")
+    solution["TIMESTAMP"] = pd.read_csv(solution_dir / "solution15_L.csv")["TIMESTAMP"]
+    raw = pd.concat([*frames, solution], ignore_index=True)
 
-    frames: list[pd.DataFrame] = []
-    for file_path in xlsx_files:
-        if file_path.name.startswith("~$"):  # skip temporary Excel lock files
-            continue
-        xl = pd.ExcelFile(file_path, engine="openpyxl")
-        for sheet in xl.sheet_names:
-            df_sheet = xl.parse(sheet)
-            df_sheet.columns = [str(c).strip() for c in df_sheet.columns]
-            if "LOAD" not in df_sheet.columns or "TIMESTAMP" not in df_sheet.columns:
-                continue
+    ts = pd.Series(pd.date_range(GEFCOM_START, periods=len(raw), freq="h"))
+    expected = [f"{t.month}{t.day}{t.year} {t.hour}:00" for t in ts]
+    if not raw["TIMESTAMP"].eq(expected).all():
+        raise ValueError(f"Unexpected or missing hours in GEFCom2014 files under {gefcom_dir}")
 
-            weather_cols = [
-                c for c in df_sheet.columns
-                if c.lower().startswith("w") and c[1:].isdigit()
-            ]
-            if not weather_cols:
-                continue
-
-            sub = pd.DataFrame()
-            sub["timestamp"] = _parse_gefcom_timestamp(df_sheet["TIMESTAMP"])
-            sub["load_mw"] = pd.to_numeric(df_sheet["LOAD"], errors="coerce")
-
-            # GEFCom2014 temperatures are in °F -> convert to °C
-            weather_f = df_sheet[weather_cols].apply(pd.to_numeric, errors="coerce")
-            weather_c = (weather_f - 32.0) * (5.0 / 9.0)
-            sub["temp_c"] = weather_c.mean(axis=1)
-            sub["temp_min_c"] = weather_c.min(axis=1)
-            sub["temp_max_c"] = weather_c.max(axis=1)
-
-            # Keep rows where actual historical LOAD is recorded
-            sub = sub.dropna(subset=["timestamp", "load_mw", "temp_c"])
-            frames.append(sub)
-
-    if not frames:
-        raise ValueError(f"No valid LOAD + weather sheets parsed from {gefcom_dir}")
-
-    combined = (
-        pd.concat(frames, ignore_index=True)
-        .sort_values("timestamp")
-        .drop_duplicates(subset=["timestamp"], keep="last")
-        .reset_index(drop=True)
+    # 25 weather stations, °F -> °C
+    stations = (raw[[f"w{i}" for i in range(1, 26)]] - 32.0) * (5.0 / 9.0)
+    data = pd.DataFrame(
+        {
+            "timestamp": ts,
+            "load_mw": raw["LOAD"],
+            "temp_c": stations.mean(axis=1),
+            "temp_min_c": stations.min(axis=1),
+            "temp_max_c": stations.max(axis=1),
+        }
     )
-    return combined
+    # Load is only published from 2005 onwards
+    return data.dropna().reset_index(drop=True)
 
 
 def generate_synthetic_grid_data(
@@ -118,21 +92,23 @@ def generate_synthetic_grid_data(
 def load_or_create_dataset(
     parquet_path: Path = DEFAULT_DATA_PATH,
     gefcom_dir: Path | None = None,
-) -> pd.DataFrame:
-    """Load cached Parquet, parse raw GEFCom2014-L-V2 Excel files, or fall back to synthetic data."""
+) -> tuple[pd.DataFrame, str]:
+    """
+    Return (data, source), where source is "GEFCom2014" or "synthetic".
+
+    Only real data is cached, so a synthetic run can never be mistaken for a real one.
+    """
     if parquet_path.exists():
-        print(f"Loaded cached dataset from {parquet_path}")
-        return pd.read_parquet(parquet_path).sort_values("timestamp").reset_index(drop=True)
+        print(f"Loaded cached GEFCom2014 dataset from {parquet_path}")
+        return pd.read_parquet(parquet_path), "GEFCom2014"
 
-    parquet_path.parent.mkdir(parents=True, exist_ok=True)
     target_dir = gefcom_dir or next((p for p in GEFCOM_CANDIDATE_DIRS if p.exists()), None)
+    if target_dir is None:
+        print("WARNING: GEFCom2014 not found; using SYNTHETIC data. Do not report these metrics.")
+        return generate_synthetic_grid_data(), "synthetic"
 
-    if target_dir is not None and target_dir.exists():
-        print(f"Parsing GEFCom2014 Excel files from {target_dir}...")
-        df = parse_gefcom2014_load(target_dir)
-    else:
-        print("GEFCom2014 directory not found; generating synthetic dataset...")
-        df = generate_synthetic_grid_data()
-
+    print(f"Parsing GEFCom2014 CSV files from {target_dir}...")
+    df = parse_gefcom2014_load(target_dir)
+    parquet_path.parent.mkdir(parents=True, exist_ok=True)
     df.to_parquet(parquet_path, index=False)
-    return df
+    return df, "GEFCom2014"

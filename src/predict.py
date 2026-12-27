@@ -9,9 +9,22 @@ import numpy as np
 import pandas as pd
 import shap
 
-from src.features import build_features
+from src.features import HORIZON_HOURS, build_features
 
 MODELS_DIR = Path("models")
+
+
+def forecast_timestamps(feat_df: pd.DataFrame) -> pd.Series:
+    """Hour each forecast is for: a row built at time t forecasts t + HORIZON_HOURS."""
+    return pd.to_datetime(feat_df["timestamp"]) + pd.Timedelta(hours=HORIZON_HOURS)
+
+
+def align_actuals(raw_df: pd.DataFrame, feat_df: pd.DataFrame, actual_load) -> np.ndarray:
+    """Match observed load to the hour being forecast (NaN where not yet observed)."""
+    observed = pd.Series(
+        np.asarray(actual_load, dtype=float), index=pd.to_datetime(raw_df["timestamp"]).to_numpy()
+    )
+    return observed.reindex(forecast_timestamps(feat_df).to_numpy()).to_numpy()
 
 
 class QuantilePredictor:
@@ -110,7 +123,7 @@ def run_inference_pipeline(
 
     Args:
         df: Raw DataFrame with timestamp, load_mw, temp_c columns
-        actual_load: Optional observed load for anomaly flagging
+        actual_load: Optional observed load, one value per row of df, for anomaly flagging
         explain: If True, compute SHAP explanations (slower)
 
     Returns:
@@ -118,6 +131,8 @@ def run_inference_pipeline(
     """
     feat_df = build_features(df, is_train=False)
     predictor = QuantilePredictor()
+    if actual_load is not None:
+        actual_load = align_actuals(df, feat_df, actual_load)
     pred = predictor.predict(feat_df, actual_load=actual_load)
 
     result = {

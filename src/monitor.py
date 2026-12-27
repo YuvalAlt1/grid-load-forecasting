@@ -36,7 +36,8 @@ class DriftDetector:
             Dict with drift summary and per-feature metrics
         """
         report = Report(metrics=[DataDriftPreset()])
-        report.run(reference_data=self.reference_df, current_data=current_df)
+        cols = list(self.reference_df.columns)
+        snapshot = report.run(current_data=current_df[cols], reference_data=self.reference_df)
 
         result = {
             "num_reference_rows": len(self.reference_df),
@@ -45,12 +46,12 @@ class DriftDetector:
         }
 
         # Extract drift results (structure depends on Evidently version)
-        drift_metrics = report.as_dict()
+        drift_metrics = snapshot.dict()
         result["raw_metrics"] = drift_metrics
 
         if html_report_path:
             REPORTS_DIR.mkdir(parents=True, exist_ok=True)
-            report.save_html(str(html_report_path))
+            snapshot.save_html(str(html_report_path))
             result["report_path"] = str(html_report_path)
 
         return result
@@ -96,7 +97,7 @@ class DriftDetector:
             psi = _compute_psi(ref_vals, curr_vals)
             is_drifted_psi = psi > threshold_psi
 
-            is_drifted = is_drifted_ks or is_drifted_psi
+            is_drifted = bool(is_drifted_ks or is_drifted_psi)
             if is_drifted:
                 result["drifted_features"].append(col)
 

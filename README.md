@@ -1,11 +1,11 @@
 # Probabilistic Grid Load Forecasting & Drift Detection Service
 
-An end-to-end machine learning microservice for 24-hour ahead regional electricity demand forecasting with calibrated uncertainty intervals (**P10 / P50 / P90**), real-time anomaly detection, and automated data-drift monitoring.
+An end-to-end machine learning microservice for 24-hour ahead regional electricity demand forecasting with uncertainty intervals (**P10 / P50 / P90**), real-time anomaly detection, and automated data-drift monitoring.
 
 ## 🎯 Key Highlights
 
 * **Leakage-Free Feature Pipeline:** Deterministic cyclical calendar encodings, thermal response features (Heating/Cooling Degree Hours), and strictly backward-looking rolling/lag statistics verified via automated `pytest` leakage tests.
-* **Probabilistic Modeling & Walk-Forward Validation:** Benchmarks LightGBM Quantile Regressors against a Seasonal Naive baseline across expanding-window `TimeSeriesSplit` folds using MAE, sMAPE, Pinball Loss, and 80% Prediction Interval Coverage Probability (PICP).
+* **Probabilistic Modeling & Walk-Forward Validation:** Benchmarks LightGBM Quantile Regressors against weekly and daily seasonal naive baselines across expanding-window `TimeSeriesSplit` folds using MAE, sMAPE, Pinball Loss, and 80% Prediction Interval Coverage Probability (PICP).
 * **Production Serving & Observability:** Containerized FastAPI inference service providing quantile predictions, residual-based anomaly flags, SHAP feature attributions, and Evidently AI distribution drift reports.
 
 ---
@@ -46,23 +46,29 @@ graph LR
 
 ---
 
-## 📊 Model Performance (Walk-Forward CV)
+## 📊 Model Performance (Walk-Forward CV on GEFCom2014)
 
-| Metric | Naive Baseline | LightGBM P50 |
-|--------|---|---|
-| **MAE (MW)** | 92.69 | **32.62** |
-| **sMAPE (%)** | 6.27 | **2.21** |
-| **Pinball Loss (P10)** | — | **7.83** |
-| **Pinball Loss (P50)** | — | **16.31** |
-| **Pinball Loss (P90)** | — | **7.97** |
-| **PICP (target 0.80)** | — | **0.73** |
-| **Inference Latency (24h)** | — | **6.96 ms** |
+Tested on 360 days (Jan 6, 2011 – Jan 1, 2012) in 12 folds of 30 days, so every season is covered.
 
-**Key Observations:**
-- 65% MAE improvement over seasonal naive (7-day lag)
-- 80% interval coverage (PICP = 0.73) with well-calibrated quantiles
-- Sub-10ms inference latency for batch predictions
-- 24 input features; 17,328 training rows
+| Metric | Naive (same hour, 7 days before) | Naive (same hour, 1 day before) | LightGBM P50 |
+|--------|------|------|------|
+| MAE | 26.29 | 16.49 | **7.63** |
+| MAPE (%) | 19.88 | 12.59 | **6.47** |
+
+| Interval metric | Value |
+|--------|------|
+| Pinball loss (P10 / P50 / P90) | 2.09 / 3.81 / 1.84 |
+| 80% interval coverage (PICP) | 0.75 |
+
+**Key observations:**
+- MAE is 71% lower than the weekly baseline and 54% lower than the daily baseline.
+- The 80% intervals are slightly too narrow: they cover 75% of hours. Conformal calibration would be the next step.
+- The median absolute percentage error is 3.8%. The mean is pulled up by Aug 27–28, 2011, when load fell far below normal levels.
+- 24 input features; 61,152 training rows.
+
+**Limitation: perfect weather forecast.** The temperature features use the *observed* temperature at the target hour, so these results assume a perfect weather forecast. Using only the current temperature instead, MAE rises to 14.07 (MAPE 10.95%). With real weather forecasts, expect results between the two.
+
+The load files do not state a unit; `load_mw` is this project's naming.
 
 ---
 
@@ -71,7 +77,7 @@ graph LR
 ```
 grid-load-forecasting/
 ├── src/
-│   ├── data_loader.py          # GEFCom2014 parser + synthetic fallback
+│   ├── data_loader.py          # GEFCom2014 CSV parser + synthetic fallback
 │   ├── features.py             # Leakage-free feature engineering
 │   ├── train.py                # Walk-forward validation & model training
 │   ├── predict.py              # Inference + anomaly detection + SHAP
@@ -80,14 +86,15 @@ grid-load-forecasting/
 ├── tests/
 │   ├── test_features.py        # Leakage verification
 │   ├── test_api.py             # Endpoint tests
+│   ├── test_data_and_baseline.py  # Parser and baseline tests
 │   └── test_pipeline.py        # End-to-end pipeline tests
 ├── models/
 │   ├── quantile_lgbm_bundle.joblib    # Trained models + feature schema
 │   ├── reference_features.parquet     # Reference distribution for drift
 │   └── metrics.json                   # Training metrics
 ├── data/
-│   ├── hourly_load.parquet           # Cached training data
-│   └── GEFCom2014 Data/              # Raw Excel files (optional)
+│   ├── gefcom2014_load.parquet       # Cached training data
+│   └── GEFCom2014 Data/              # Raw CSV files (see Quick Start)
 ├── Dockerfile                   # Multi-stage containerization
 ├── .github/workflows/ci.yml     # GitHub Actions CI/CD
 ├── requirements.txt             # Python dependencies
@@ -104,7 +111,10 @@ grid-load-forecasting/
 pip install -r requirements.txt
 ```
 
-### 2. **Train Models**
+### 2. **Add the Data and Train Models**
+
+Download GEFCom2014 and extract it so that `data/GEFCom2014 Data/GEFCom2014-L_V2/Load/` exists.
+Without it, training runs on synthetic data: `metrics.json` then says `"data_source": "synthetic"`, and those numbers should not be reported.
 
 ```bash
 python -m src.train
@@ -180,7 +190,9 @@ curl -X GET http://localhost:8000/health
 ### **POST /predict**
 Generate P10/P50/P90 forecasts with optional anomaly detection and SHAP explanations.
 
-**Request:**
+Send at least 193 consecutive hourly records (168h of lag history, the current hour and the 24h horizon). Leave out `load_mw` for future hours and use the weather forecast for their temperatures. Each forecast's `timestamp` is the hour being forecast. Hours with an observed load are also checked for anomalies.
+
+**Request** (shortened; the values are illustrative):
 ```bash
 curl -X POST http://localhost:8000/predict \
   -H "Content-Type: application/json" \
@@ -200,6 +212,7 @@ curl -X POST http://localhost:8000/predict \
         "temp_min_c": 5.7,
         "temp_max_c": 12.3
       }
+      // ... at least 193 records in total
     ],
     "explain": true
   }'
@@ -216,7 +229,7 @@ curl -X POST http://localhost:8000/predict \
       "p90": 1330.8,
       "actual_load_mw": 1250.5,
       "is_anomaly": false,
-      "anomaly_severity": 0.15,
+      "anomaly_severity": 0.0,
       "top_shap_features": [
         ["hour_sin", 45.3],
         ["hdd_18", -32.1],
@@ -225,7 +238,7 @@ curl -X POST http://localhost:8000/predict \
     }
   ],
   "summary": {
-    "num_forecasts": 2,
+    "num_forecasts": 1,
     "num_anomalies": 0
   }
 }
@@ -286,7 +299,7 @@ curl -X POST http://localhost:8000/drift-check \
 
 ### **4. Walk-Forward Validation**
 - **Why:** Time-series data violates i.i.d. assumptions; expanding-window (non-overlapping test folds) prevents leakage.
-- **Result:** 4 folds with realistic deployment-like evaluation.
+- **Result:** 12 folds of 30 days covering a full year, with a 24-hour gap so no training target falls inside a test fold.
 
 ### **5. SHAP for Model Interpretability**
 - **Why:** Tree-model SHAP values provide local feature attributions for each prediction.
@@ -306,7 +319,7 @@ curl -X POST http://localhost:8000/drift-check \
 
 ### **Integration Tests**
 - `test_api.py` — FastAPI endpoints, Pydantic validation, anomaly detection workflow.
-- 24 passed tests covering happy paths, edge cases, and error handling.
+- Tests covering happy paths, edge cases, and error handling.
 
 ### **Code Quality**
 - `ruff check` — Linting, import sorting, type hints.
@@ -318,7 +331,7 @@ curl -X POST http://localhost:8000/drift-check \
 
 | Package | Version | Purpose |
 |---------|---------|---------|
-| **pandas** | ≥2.2.0 | Data manipulation |
+| **pandas** | ≥2.0.0, <2.2.0 | Data manipulation |
 | **numpy** | ≥1.26.0 | Numerical operations |
 | **scikit-learn** | ≥1.4.0 | TimeSeriesSplit, metrics |
 | **lightgbm** | ≥4.3.0 | Quantile regression |
@@ -372,7 +385,7 @@ docker push my-registry/grid-load-forecasting:latest
 | **Model not found (500 error)** | Run `python -m src.train` to generate `models/quantile_lgbm_bundle.joblib` |
 | **Drift detection hangs** | Evidently can be slow on large batches; skip HTML reports if performance critical |
 | **Import errors** | Ensure all dependencies installed: `pip install -r requirements.txt` |
-| **Tests skip (FileNotFoundError)** | Expected in CI; models only available after training locally |
+| **Tests skip (FileNotFoundError)** | A few pipeline tests need a trained model; the API tests train their own small one |
 
 ---
 

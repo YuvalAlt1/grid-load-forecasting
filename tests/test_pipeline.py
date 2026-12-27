@@ -204,12 +204,9 @@ class TestEndToEndInference:
     def test_inference_with_explanations(self):
         """Inference with SHAP explanations should include top features."""
         try:
-            raw = generate_synthetic_grid_data(periods=100)
+            raw = generate_synthetic_grid_data(periods=300)
             result = run_inference_pipeline(raw, explain=True)
 
-            assert "top_shap_features" in result or "predictions" in result
+            assert len(result["top_shap_features"]) == result["num_predictions"]
         except FileNotFoundError:
             pytest.skip("Model not available")
-        except (RuntimeError, ValueError, AttributeError) as e:
-            # SHAP might fail in some environments
-            pytest.skip(f"SHAP explanation failed: {e}")
